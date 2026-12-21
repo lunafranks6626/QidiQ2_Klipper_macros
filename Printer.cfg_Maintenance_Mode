@@ -1,0 +1,9 @@
+[gcode_macro MAINTENANCE_MODE]
+description: Move toolhead to the centre, lowers bed to bottom and disables steppers.
+gcode:  
+    G28
+    G90
+    G1 X135 Y135 F6000
+    G1 Z256 F1200
+    M400
+    M84
