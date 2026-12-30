@@ -1,0 +1,9 @@
+[heater_fan gears_fan]
+pin:THR:PB10
+max_power: 1.0
+shutdown_speed: 0.0
+cycle_time: 0.0100
+kick_start_time: 0.100
+heater: extruder
+heater_temp: 50.0
+fan_speed: 1.0
