@@ -1,0 +1,142 @@
+[gcode_macro PRINT_START]
+gcode:
+    _BOX_APPLY_SLOT_MAP
+    # Extrusion at 100 %: a failed pressure advance sweep can leave its flow ratio (q2_pa_calibrate.cfg)
+    M221 S100
+    DISABLE_ALL_SENSOR #disables the filament runout sensor
+    CLEAR_PAUSE
+    HELIX_RESET                     # HelixScreen: clean state for this print
+    # Adapt the MMU to the material before any load/sync (TOOL_MATERIALS/REFERENCED_TOOLS are sent by the slicer)
+    _MMU_FLEX_PROFILE TOOL_MATERIALS="{params.TOOL_MATERIALS}" REFERENCED_TOOLS="{params.REFERENCED_TOOLS}" INITIAL_TOOL="{params.INITIAL_TOOL}"
+    # Box heating per material, like stock (mmu_keep_dry.cfg); warms up during homing and bed heating
+    _BOX_PRINT_HEAT TOOL_MATERIALS="{params.TOOL_MATERIALS}" REFERENCED_TOOLS="{params.REFERENCED_TOOLS}"
+
+    {% set bedtemp = params.get('BED') | int %}
+    {% set hotendtemp = params.get('HOTEND') | int %}
+    {% set chambertemp = params.get('CHAMBER', 0) | int %}
+    {% set extruder = params.EXTRUDER|default(0)|int %}
+    # Steps HelixScreen can turn off for one print (its print options): it adds them to this line
+    # of the file it starts. A mesh is only skipped when there is one to reuse.
+    {% set skip_nozzle_clean = params.SKIP_NOZZLE_CLEAN|default(0)|int %}
+    {% set skip_bed_mesh = params.SKIP_BED_MESH|default(0)|int %}
+    {% set mesh = printer.bed_mesh if printer.bed_mesh is defined else {} %}
+    {% set reuse_mesh = mesh.profile_name|default('') or ('ADAPTIVE' if 'ADAPTIVE' in mesh.profiles|default({}) else '') %}
+    # Mesh area: the slicer's first layer (OrcaSlicer start G-code: prime tower, skirt and brim
+    # included) plus the objects, with a margin that covers _BOX_PURGE_LINES (q2_purge.cfg).
+    # Without those bounds (HelixScreen reprint, other slicer), Klipper's adaptive mesh.
+    # Bicubic, a point at least every mesh_spacing mm: measured on a Q2 bed with a 0.33 mm bump
+    # (docs/reference/bed-mesh.md), Klipper's 6 points per bed width with lagrange missed it by
+    # up to 0.14 mm; 30 mm with bicubic by 0.065 mm. Bicubic needs 4 points per axis.
+    {% set mesh_margin = 10 %}
+    {% set mesh_spacing = 30 %}
+    {% set mesh_min_count = 4 %}
+    {% set mesh_cfg = printer.configfile.settings.bed_mesh|default({}) %}
+    {% set mesh_area = "ADAPTIVE=1 ADAPTIVE_MARGIN=%d" % mesh_margin %}
+    {% if mesh_cfg.mesh_min is defined %}
+        # Klipper scales the configured count to the area: the same density over the whole bed
+        {% set mesh_area = mesh_area ~ " PROBE_COUNT=%d,%d" % (
+            ((mesh_cfg.mesh_max[0] - mesh_cfg.mesh_min[0]) / mesh_spacing)|round(0, 'ceil')|int + 1,
+            ((mesh_cfg.mesh_max[1] - mesh_cfg.mesh_min[1]) / mesh_spacing)|round(0, 'ceil')|int + 1) %}
+    {% endif %}
+    {% set first_min = (params.FIRST_LAYER_MIN|default('')|string).split(',') %}
+    {% set first_max = (params.FIRST_LAYER_MAX|default('')|string).split(',') %}
+    {% if first_min|length == 2 and first_max|length == 2 and mesh_cfg.mesh_min is defined %}
+        {% set objects = printer.exclude_object.objects if printer.exclude_object is defined else [] %}
+        {% set points = objects | map(attribute='polygon') | sum(start=[]) %}
+        {% set xs = [first_min[0]|float, first_max[0]|float] + (points | map(attribute=0) | list) %}
+        {% set ys = [first_min[1]|float, first_max[1]|float] + (points | map(attribute=1) | list) %}
+        {% set lo = [[xs|min - mesh_margin, mesh_cfg.mesh_min[0]]|max, [ys|min - mesh_margin, mesh_cfg.mesh_min[1]]|max] %}
+        {% set hi = [[xs|max + mesh_margin, mesh_cfg.mesh_max[0]]|min, [ys|max + mesh_margin, mesh_cfg.mesh_max[1]]|min] %}
+        {% if hi[0] > lo[0] and hi[1] > lo[1] %}
+            {% set counts = [] %}
+            {% for axis in (0, 1) %}
+                {% set _ = counts.append([((hi[axis] - lo[axis]) / mesh_spacing)|round(0, 'ceil')|int + 1, mesh_min_count]|max) %}
+            {% endfor %}
+            # PROFILE: without it Klipper would overwrite the "default" profile
+            {% set mesh_area = "MESH_MIN=%.2f,%.2f MESH_MAX=%.2f,%.2f PROBE_COUNT=%d,%d PROFILE=ADAPTIVE" % (
+                lo[0], lo[1], hi[0], hi[1], counts[0], counts[1]) %}
+        {% endif %}
+    {% endif %}
+    {% set mesh_area = mesh_area ~ " ALGORITHM=bicubic" %}
+
+    M104 S0
+    {% if chambertemp == 0 %}
+        M106 P3 S255
+    {% endif %}
+    M140 S{bedtemp}    
+	M141 S{chambertemp}
+    # Always do a REAL home at print start: never trust homed_axes here, a
+    # FAKE_HOME_Z or stale session would otherwise let the print run on
+    # bogus coordinates (motors grinding into the frame).
+    HELIX_PHASE_HOMING
+    G28
+    SET_GCODE_OFFSET Z=0 MOVE=0
+
+    {% if skip_nozzle_clean %}
+        RESPOND MSG="PRINT_START: nozzle cleaning skipped for this print"
+  
+    {% else %}
+        HELIX_PHASE_CLEANING
+        NOZZLE_WIPE HOTEND={hotendtemp} # heat, wipe and scrub the nozzle on the brush (no purge)
+        M104 S150
+        G4 P3000
+        M400
+        # Re-home with a clean nozzle (like the stock Qidi PRINT_START): the load cell Z0 must not include residue
+        HELIX_PHASE_HOMING
+        G28
+    {% endif %}
+
+    M104 S150
+    HELIX_PHASE_HEATING_BED
+    M190 S{bedtemp}   
+    M191 S{chambertemp}
+    M400
+    G4 P3000
+
+    # Z tilt while hot, just before the mesh: the bed has already expanded
+    HELIX_PHASE_Z_TILT
+    Z_TILT_ADJUST
+
+    G90
+    {% if skip_bed_mesh and reuse_mesh %}
+        # The mesh in use, else the last print's (PRINT_END clears it): for a reprint of the same part
+        RESPOND MSG="PRINT_START: bed mesh skipped for this print, reusing {reuse_mesh}"
+        BED_MESH_PROFILE LOAD={reuse_mesh}
+    {% else %}
+        {% if skip_bed_mesh %}
+            RESPOND MSG="PRINT_START: no bed mesh to reuse, probing one anyway"
+        {% endif %}
+        HELIX_PHASE_BED_MESH
+        BED_MESH_CALIBRATE {mesh_area}
+        # Klipper does not name an adaptive mesh: save it so PLR_SAVE_MESH can keep it for a resume
+        BED_MESH_PROFILE SAVE=ADAPTIVE
+        # Warn (never stops the print) when the mesh looks like something is on the bed
+        _CHECK_PROBED_MESH
+    {% endif %}
+    G0 Z50 F600
+    # Heat over the chute: ooze drops into the bucket and the load/purge starts from there
+    MOVE_TO_TRASH
+    HELIX_PHASE_HEATING_NOZZLE
+    M109 S{hotendtemp}
+    # Back to the configured limit: BUCKET_PURGE restores the acceleration it starts with, and the
+    # start G-code travels to the bed before the slicer sets its own
+    SET_VELOCITY_LIMIT ACCEL={printer.configfile.settings.printer.max_accel}
+    
+    # 3. MMU setup + chargement initial (maintenant safe car homed)
+    HELIX_PHASE_PURGING
+    MMU_START_SETUP INITIAL_TOOL={params.INITIAL_TOOL} TOTAL_TOOLCHANGES={params.TOTAL_TOOLCHANGES} REFERENCED_TOOLS="{params.REFERENCED_TOOLS}" TOOL_COLORS="{params.TOOL_COLORS}" TOOL_TEMPS="{params.TOOL_TEMPS}" TOOL_MATERIALS="{params.TOOL_MATERIALS}" FILAMENT_NAMES="{params.FILAMENT_NAMES}" PURGE_VOLUMES="{params.PURGE_VOLUMES}"
+    # After the setup, which clears them
+    {% if printer.mmu is defined %}
+        MMU_ERROR_DIALOG ABORT=1 BUTTONS="Retry load|_BOX_RETRY_LOAD|primary,Recover and resume|_BOX_RECOVER_RESUME|warning"
+    {% endif %}
+    MMU_START_CHECK
+    # New spools from an NFC tag waiting for a pressure advance calibration (q2_pa_calibrate.cfg)
+    {% if printer["gcode_macro _SPOOL_PA_PRINT_START"] is defined %}
+        _SPOOL_PA_PRINT_START REFERENCED_TOOLS="{params.REFERENCED_TOOLS}" HOTEND={hotendtemp}
+    {% endif %}
+    MMU_START_LOAD_INITIAL_TOOL         ; Charge le tool initial (peut unload/cut/load)
+
+    set_zoffset
+    ENABLE_ALL_SENSOR
+    save_last_file
+    HELIX_READY                     # HelixScreen: preparation done, print starts
